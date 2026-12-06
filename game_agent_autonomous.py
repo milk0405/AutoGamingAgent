@@ -80,6 +80,7 @@ current_plan = {"goal": "Initialize", "steps": []}
 last_progress_time = time.time()
 stuck_detection_count = 0
 held_keys = set()          # Keys currently pressed down, so recovery can always release them
+held_mouse_buttons = set() # Mouse buttons currently held down, so recovery/exit can release them
 capture_failures = 0       # Consecutive failed captures (missing window), used for rate-limited logging
 
 
@@ -91,6 +92,22 @@ def release_all_keys():
         except Exception:
             pass
         held_keys.discard(target_key)
+
+
+def release_all_mouse_buttons():
+    """Release every mouse button this agent is still holding."""
+    for btn in list(held_mouse_buttons):
+        try:
+            mouse_ctrl.release(btn)
+        except Exception:
+            pass
+        held_mouse_buttons.discard(btn)
+
+
+def release_all_inputs():
+    """Release all held keys and mouse buttons cleanly."""
+    release_all_keys()
+    release_all_mouse_buttons()
 
 
 def ensure_game_focus():
@@ -227,15 +244,17 @@ def mouse_action(action: str, button: str = "left", x: int = None, y: int = None
             time.sleep(0.02)  # Brief delay to allow cursor repositioning before click event.
 
         btn = pynput.mouse.Button.left if button == "left" else pynput.mouse.Button.right
-        
+
         if action == "move":
             pass
         elif action == "click":
             mouse_ctrl.click(btn, 1)
         elif action == "press":
             mouse_ctrl.press(btn)
+            held_mouse_buttons.add(btn)
         elif action == "release":
             mouse_ctrl.release(btn)
+            held_mouse_buttons.discard(btn)
         else:
             return f"Error: Invalid mouse action '{action}'. Use 'move', 'click', 'press', or 'release'."
         return f"Success: mouse {action}"
@@ -539,9 +558,9 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
             if stasis_duration > CIRCUIT_BREAKER_TIMEOUT or (screen_static and action_loop):
                 stuck_detection_count += 1
                 print(f"⚠️ [Circuit Breaker] Screen stasis detected ({stasis_duration:.1f}s, diff={frame_diff:.2f})! Count: {stuck_detection_count}")
-                # Drop every key we are still holding first: a stuck direction key
+                # Drop every key/button we are still holding first: a stuck input
                 # would otherwise cancel the "opposite direction" recovery input.
-                release_all_keys()
+                release_all_inputs()
                 repeat_streak = 0
                 update_plan(
                     status="STUCK",
@@ -555,7 +574,7 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
                     f"\n[CRITICAL CIRCUIT BREAKER ALERT #{stuck_detection_count}]\n"
                     f"Screen has remained visually static for {stasis_duration:.1f}s despite recent tool calls. "
                     "Your previous actions are NOT making progress (blocked by wall/obstacle or deadlocked). "
-                    "All held keys were released. "
+                    "All held keys and mouse buttons were released. "
                     "You MUST call 'update_plan' with a new alternative route or opposite direction/aim immediately."
                 )
                 # Back off progressively so a truly impassable state is not hammered every 5 seconds.
@@ -651,8 +670,9 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
             # NOTE: Loop delay is kept low to ensure responsive frame-by-frame monitoring.
 
     except KeyboardInterrupt:
-        release_all_keys()
         print("\n🛑 Autonomous Agent stopped by user.")
+    finally:
+        release_all_inputs()
 
 if __name__ == "__main__":
     # Execute the autonomous agent loop with parameters defined at the top.
