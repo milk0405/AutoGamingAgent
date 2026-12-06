@@ -5,7 +5,7 @@ Architecture:
 - Utilizes an OpenAI-compatible API (OmniRoute gateway) with multi-modal vision inputs.
 - Employs Function Calling for structured planning and execution (Keyboard + Mouse).
 - Integrates win32gui client-area coordinate mapping to eliminate multi-monitor DPI offset errors.
-- Implements a Circuit Breaker pattern for deadlock/stuck recovery without human intervention.
+- Implements a visual-stasis Circuit Breaker pattern for deadlock/stuck recovery without human intervention.
 - Supports dynamic language settings for internal reasoning and prompt direction.
 """
 
@@ -15,7 +15,7 @@ import time
 import base64
 import json
 import mss
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 import pynput
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -30,7 +30,9 @@ import ctypes
 TARGET_WINDOW_TITLE = "TargetGameWindow"  # Target game window title substring for HWND lookup
 DEFAULT_AGENT_LANGUAGE = "en"            # Default language context for reasoning and system prompts ('en', 'ko')
 MAX_SHORT_TERM_FRAMES = 2                # Number of recent frames to retain for short-term memory stream
-CIRCUIT_BREAKER_TIMEOUT = 5.0            # Inactivity threshold (seconds) to trigger deadlock recovery
+CIRCUIT_BREAKER_TIMEOUT = 5.0            # Screen stasis threshold (seconds) to trigger deadlock recovery
+SCREEN_DIFF_THRESHOLD = 3.5              # Mean pixel delta (0-255) below which screen is considered static/stuck
+STASIS_THUMBNAIL_SIZE = (64, 36)         # Low-res grayscale thumbnail size for fast visual stasis comparison
 SCREEN_THUMBNAIL_SIZE = (800, 450)       # Downscaled resolution for vision API token optimization
 JPEG_QUALITY = 80                        # Compression quality for captured screenshot JPEGs (0-100)
 TICK_INTERVAL = 0.05                     # Main loop tick delay to prevent excessive CPU consumption
@@ -67,7 +69,7 @@ last_capture_meta = {
 }
 game_memory = "- Controls: WASD/Arrows (Move), Space (Jump), Mouse (Aim & Click)\n- Rules: Not learned yet"
 current_plan = {"goal": "Initialize", "steps": []}
-last_action_time = time.time()
+last_progress_time = time.time()
 stuck_detection_count = 0
 
 # --- Tool Definitions ---
@@ -301,17 +303,30 @@ def find_window_hwnd(window_title: str):
     win32gui.EnumWindows(enum_windows_callback, results)
     return results[0] if results else None
 
+def compute_frame_diff(prev_gray: Image.Image, curr_gray: Image.Image) -> float:
+    """
+    Compute mean absolute pixel difference (0-255) between two downscaled grayscale frames.
+    Used to detect screen stasis independently of LLM tool-call frequency.
+    """
+    if prev_gray is None or curr_gray is None:
+        return float("inf")
+    if prev_gray.size != curr_gray.size:
+        return float("inf")
+    diff_img = ImageChops.difference(prev_gray, curr_gray)
+    stat = ImageStat.Stat(diff_img)
+    return stat.mean[0]
+
 def capture_game_client_area(window_title: str):
     """
     Capture only the client area of the target game window using win32gui and mss.
-    Design Choice: Caches the HWND globally to avoid expensive EnumWindows overhead per frame.
+    Returns a tuple of (base64_jpeg_str, downscaled_grayscale_pil_image) or (None, None).
     """
     global cached_hwnd, last_capture_meta
     try:
         if not cached_hwnd or not win32gui.IsWindow(cached_hwnd):
             cached_hwnd = find_window_hwnd(window_title)
             if not cached_hwnd:
-                return None
+                return None, None
 
         # Convert window-relative client rect coordinates to absolute screen coordinates.
         client_rect = win32gui.GetClientRect(cached_hwnd)
@@ -324,7 +339,7 @@ def capture_game_client_area(window_title: str):
         height = bottom - top
 
         if width <= 0 or height <= 0:
-            return None
+            return None, None
 
         capture_area = {"top": top, "left": left, "width": width, "height": height}
 
@@ -341,47 +356,75 @@ def capture_game_client_area(window_title: str):
                 "image_width": img.width,
                 "image_height": img.height
             }
+
+            # Build tiny grayscale fingerprint for stasis detection
+            stasis_gray = img.convert("L").resize(STASIS_THUMBNAIL_SIZE, Image.Resampling.BILINEAR)
             
             buffer = io.BytesIO()
             img.save(buffer, format="JPEG", quality=JPEG_QUALITY)
-            return base64.b64encode(buffer.getvalue()).decode("utf-8")
-    except Exception as e:
+            return base64.b64encode(buffer.getvalue()).decode("utf-8"), stasis_gray
+    except Exception:
         cached_hwnd = None
-        return None
+        return None, None
 
 # --- Main Autonomous Agent Loop ---
 
 def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str = DEFAULT_AGENT_LANGUAGE):
     """
-    Main event loop handling visual observation, LLM reasoning via Tool Calling, and Circuit Breaker logic.
+    Main event loop handling visual observation, LLM reasoning via Tool Calling, and Visual-Stasis Circuit Breaker logic.
     Param window_title: Target game window title string.
     Param language: Sets the language context for internal reasoning and system instructions (e.g., 'en', 'ko').
     """
-    global last_action_time, stuck_detection_count, current_plan
+    global last_progress_time, stuck_detection_count, current_plan
     
     frame_history = []
     max_frames = MAX_SHORT_TERM_FRAMES
+    prev_stasis_gray = None
+    recovery_alert = ""
 
     print(f"🚀 [Autonomous Agent Started] Target Window: '{window_title}' | Language: {language}")
     
     try:
         while True:
-            img_b64 = capture_game_client_area(window_title)
+            img_b64, curr_stasis_gray = capture_game_client_area(window_title)
             if not img_b64:
                 time.sleep(0.5)
                 continue
+
+            # Measure actual visual progress independently of tool_calls frequency.
+            current_time = time.time()
+            frame_diff = compute_frame_diff(prev_stasis_gray, curr_stasis_gray)
+            prev_stasis_gray = curr_stasis_gray
+
+            if frame_diff >= SCREEN_DIFF_THRESHOLD:
+                last_progress_time = current_time
+                recovery_alert = ""
 
             frame_history.append(img_b64)
             if len(frame_history) > max_frames:
                 frame_history.pop(0)
 
-            # Circuit Breaker Pattern: Forces recovery planning if screen state or actions remain stagnant beyond timeout.
-            current_time = time.time()
-            if current_time - last_action_time > CIRCUIT_BREAKER_TIMEOUT:
+            # Circuit Breaker Pattern: Triggers recovery planning only when screen stasis persists beyond timeout.
+            stasis_duration = current_time - last_progress_time
+            if stasis_duration > CIRCUIT_BREAKER_TIMEOUT:
                 stuck_detection_count += 1
-                print(f"⚠️ [Circuit Breaker] Deadlock/Stuck suspected! Count: {stuck_detection_count}")
-                current_plan = {"goal": "RECOVERY_MODE", "steps": ["Press R or Jump to escape stuck position", "Change movement direction"]}
-                last_action_time = current_time
+                print(f"⚠️ [Circuit Breaker] Screen stasis detected ({stasis_duration:.1f}s, diff={frame_diff:.2f})! Count: {stuck_detection_count}")
+                update_plan(
+                    status="STUCK",
+                    reason="Screen stasis detected",
+                    next_steps=[
+                        "Abort previous blocked movement or aim",
+                        "Execute opposite direction, jump, or reset action to break deadlock"
+                    ]
+                )
+                recovery_alert = (
+                    f"\n[CRITICAL CIRCUIT BREAKER ALERT #{stuck_detection_count}]\n"
+                    f"Screen has remained visually static for {stasis_duration:.1f}s despite recent tool calls. "
+                    "Your previous actions are NOT making progress (blocked by wall/obstacle or deadlocked). "
+                    "You MUST call 'update_plan' with a new alternative route or opposite direction/aim immediately."
+                )
+                # Reset progress timer after triggering recovery so the agent gets a fresh window to execute the new plan.
+                last_progress_time = current_time
 
             # Dynamic language instruction injected into system prompt based on user parameter.
             lang_instruction = f"All reasoning, plan goals, and plan steps must be written in '{language}' language." if language != "en" else "All reasoning must be in English."
@@ -391,6 +434,7 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
             Analyze the sequence of game screens, check the [Global Memory] and [Current Plan], and execute tools.
             You must use 'create_plan' or 'update_plan' to structure your tactical actions. No human help is available; you must recover from deaths or obstacles by yourself.
             {lang_instruction}
+            {recovery_alert}
             
             [Global Game Memory]
             {game_memory}
@@ -425,7 +469,6 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
             response_message = response.choices[0].message
 
             if response_message.tool_calls:
-                last_action_time = time.time() # Reset inactivity timer upon valid action execution.
                 for tool_call in response_message.tool_calls:
                     fn_name = tool_call.function.name
                     fn_args = json.loads(tool_call.function.arguments)
