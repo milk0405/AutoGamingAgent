@@ -59,6 +59,12 @@ mouse_ctrl = pynput.mouse.Controller()
 
 # Global state management variables.
 cached_hwnd = None
+last_capture_meta = {
+    "client_width": SCREEN_THUMBNAIL_SIZE[0],
+    "client_height": SCREEN_THUMBNAIL_SIZE[1],
+    "image_width": SCREEN_THUMBNAIL_SIZE[0],
+    "image_height": SCREEN_THUMBNAIL_SIZE[1]
+}
 game_memory = "- Controls: WASD/Arrows (Move), Space (Jump), Mouse (Aim & Click)\n- Rules: Not learned yet"
 current_plan = {"goal": "Initialize", "steps": []}
 last_action_time = time.time()
@@ -131,14 +137,31 @@ def key_action(key: str, action_type: str, hold_duration: float = 0.1):
 
 def mouse_action(action: str, button: str = "left", x: int = None, y: int = None):
     """
-    Control mouse aiming and clicks based on absolute window client coordinates.
-    Design Choice: Moves the system cursor directly to target coordinates prior to clicking.
+    Control mouse aiming and clicks by scaling captured image coordinates back to
+    the native client resolution and converting them to absolute screen coordinates.
     """
-    print(f"🖱️ [Mouse] Action: {action}, Button: {button}, Pos: ({x}, {y})")
+    print(f"🖱️ [Mouse] Action: {action}, Button: {button}, Image Pos: ({x}, {y})")
     try:
         if x is not None and y is not None:
-            win32api.SetCursorPos((x, y))
-            time.sleep(0.02) # Brief delay to allow cursor repositioning before click event.
+            img_w = max(1, last_capture_meta["image_width"])
+            img_h = max(1, last_capture_meta["image_height"])
+            cli_w = last_capture_meta["client_width"]
+            cli_h = last_capture_meta["client_height"]
+
+            # Clamp coordinates within the captured image bounds and scale to native client size
+            clamped_x = max(0, min(x, img_w - 1))
+            clamped_y = max(0, min(y, img_h - 1))
+            client_x = int(round(clamped_x * (cli_w / img_w)))
+            client_y = int(round(clamped_y * (cli_h / img_h)))
+
+            if cached_hwnd and win32gui.IsWindow(cached_hwnd):
+                screen_x, screen_y = win32gui.ClientToScreen(cached_hwnd, (client_x, client_y))
+            else:
+                screen_x, screen_y = client_x, client_y
+
+            print(f"   └ [Coord Mapped] Client: ({client_x}, {client_y}) -> Screen: ({screen_x}, {screen_y})")
+            win32api.SetCursorPos((screen_x, screen_y))
+            time.sleep(0.02)  # Brief delay to allow cursor repositioning before click event.
 
         btn = pynput.mouse.Button.left if button == "left" else pynput.mouse.Button.right
         
@@ -240,8 +263,8 @@ tools_definition = [
                 "properties": {
                     "action": {"type": "string", "enum": ["move", "click", "press", "release"]},
                     "button": {"type": "string", "enum": ["left", "right"]},
-                    "x": {"type": "integer", "description": "Absolute screen X coordinate if needed"},
-                    "y": {"type": "integer", "description": "Absolute screen Y coordinate if needed"}
+                    "x": {"type": "integer", "description": "X coordinate within the captured game frame image (0 to image width)"},
+                    "y": {"type": "integer", "description": "Y coordinate within the captured game frame image (0 to image height)"}
                 },
                 "required": ["action"]
             }
@@ -283,7 +306,7 @@ def capture_game_client_area(window_title: str):
     Capture only the client area of the target game window using win32gui and mss.
     Design Choice: Caches the HWND globally to avoid expensive EnumWindows overhead per frame.
     """
-    global cached_hwnd
+    global cached_hwnd, last_capture_meta
     try:
         if not cached_hwnd or not win32gui.IsWindow(cached_hwnd):
             cached_hwnd = find_window_hwnd(window_title)
@@ -310,6 +333,14 @@ def capture_game_client_area(window_title: str):
             sct_img = sct.grab(capture_area)
             img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
             img.thumbnail(SCREEN_THUMBNAIL_SIZE)
+
+            # Record native client dimensions and downscaled image dimensions for accurate mouse mapping
+            last_capture_meta = {
+                "client_width": width,
+                "client_height": height,
+                "image_width": img.width,
+                "image_height": img.height
+            }
             
             buffer = io.BytesIO()
             img.save(buffer, format="JPEG", quality=JPEG_QUALITY)
