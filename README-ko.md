@@ -12,11 +12,14 @@
 
 ```text
 AutoGamingAgent/
-├── README.md              # 프로젝트 설명서 (본 문서)
+├── README.md              # 프로젝트 설명서
+├── README-ko.md           # 프로젝트 설명서 (한국어, 본 문서)
 ├── LICENSE                # 라이센스 파일 (MIT)
 ├── PLAN.md                # 개발 명세서 및 아키텍처 플랜
 ├── game_agent_autonomous.py # 메인 자율 에이전트 실행 코드
-└── .env.example           # 환경 변수 설정 템플릿
+├── requirements.txt       # 파이썬 의존성 목록
+├── .env.example           # 환경 변수 설정 템플릿
+└── .gitignore             # Git 무시 규칙
 
 ```
 
@@ -36,10 +39,10 @@ AutoGamingAgent/
 
 ### 1. 사전 요구 사항 및 패키지 설치
 
-Python 3.8 이상 환경에서 아래 라이브러리들을 설치해주세요.
+Python 3.8 이상 환경에서 `requirements.txt`에 정리된 의존성들을 설치해주세요.
 
 ```bash
-pip install mss Pillow pynput openai python-dotenv pywin32
+pip install -r requirements.txt
 
 ```
 

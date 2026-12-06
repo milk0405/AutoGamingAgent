@@ -15,6 +15,7 @@ AutoGamingAgent/
 ├── LICENSE                # MIT license
 ├── PLAN.md                # Development specification and architecture plan
 ├── game_agent_autonomous.py # Main autonomous agent execution code
+├── requirements.txt       # Python dependency list
 ├── .env.example           # Environment variable template
 └── .gitignore             # Git ignore rules
 ```
@@ -35,10 +36,10 @@ AutoGamingAgent/
 
 ### 1. Requirements and installation
 
-Use Python 3.8 or later and install the required dependencies:
+Use Python 3.8 or later and install the required dependencies from `requirements.txt`:
 
 ```bash
-pip install mss Pillow pynput openai python-dotenv pywin32
+pip install -r requirements.txt
 ```
 
 ### 2. Environment configuration (`.env`)
