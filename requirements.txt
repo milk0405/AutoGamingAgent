@@ -1,0 +1,21 @@
+# AutoGamingAgent dependencies
+# Python 3.8+ (Windows only - the agent uses Win32 APIs for window capture and input)
+# Install with:  pip install -r requirements.txt
+
+# Screen capture of the game window's client area
+mss>=9.0.1
+
+# Image resizing and JPEG encoding for the vision API
+Pillow>=10.0.0
+
+# Keyboard and mouse input synthesis
+pynput>=1.7.6
+
+# OpenAI-compatible API client (OmniRoute gateway or any OpenAI-compatible endpoint)
+openai>=1.0.0
+
+# Loads configuration from .env
+python-dotenv>=1.0.0
+
+# Win32 window handling / DPI-aware cursor positioning (Windows only)
+pywin32>=306; sys_platform == "win32"
