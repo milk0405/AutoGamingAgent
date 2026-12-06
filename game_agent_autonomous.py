@@ -25,16 +25,23 @@ import win32api
 import win32con
 import ctypes
 
+# Load .env before any configuration constant reads the environment.
+load_dotenv()
+
 # ==========================================
 # [Configuration & Global Parameters Section]
 # ==========================================
-TARGET_WINDOW_TITLE = "TargetGameWindow"  # Target game window title substring for HWND lookup
+TARGET_WINDOW_TITLE = os.getenv("TARGET_WINDOW_TITLE", "TargetGameWindow")  # Target game window title substring (override via .env)
 DEFAULT_AGENT_LANGUAGE = "en"            # Default language context for reasoning and system prompts ('en', 'ko')
 MAX_SHORT_TERM_FRAMES = 2                # Number of recent frames to retain for short-term memory stream
+MAX_COMPLETION_TOKENS = int(os.getenv("MAX_COMPLETION_TOKENS", "600"))  # Output budget per turn (plans + tool-call JSON)
 MAX_TOOL_FEEDBACK_ITEMS = 6              # Max number of recent tool results retained for next-turn feedback
 MAX_TOOL_RESULT_CHARS = 160              # Truncation limit per tool result string to keep token usage flat
-CIRCUIT_BREAKER_TIMEOUT = 5.0            # Screen stasis threshold (seconds) to trigger deadlock recovery
-SCREEN_DIFF_THRESHOLD = 3.5              # Mean pixel delta (0-255) below which screen is considered static/stuck
+CIRCUIT_BREAKER_TIMEOUT = float(os.getenv("CIRCUIT_BREAKER_TIMEOUT", "5.0"))  # Screen stasis threshold (seconds) to trigger deadlock recovery
+SCREEN_DIFF_THRESHOLD = float(os.getenv("SCREEN_DIFF_THRESHOLD", "6.0"))      # Mean pixel delta (0-255) below which screen is considered static/stuck
+STASIS_PROGRESS_STREAK = 1               # Consecutive moving frames required before the stasis timer is reset
+MAX_RESET_WINDOW = 4                     # Cap on the recovery backoff multiplier (x CIRCUIT_BREAKER_TIMEOUT)
+REPEAT_ACTION_LIMIT = 6                  # Identical consecutive turns on a static screen that mean "looping"
 STASIS_THUMBNAIL_SIZE = (64, 36)         # Low-res grayscale thumbnail size for fast visual stasis comparison
 SCREEN_THUMBNAIL_SIZE = (800, 450)       # Downscaled resolution for vision API token optimization
 JPEG_QUALITY = 80                        # Compression quality for captured screenshot JPEGs (0-100)
@@ -48,8 +55,6 @@ except Exception:
         ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         pass
-
-load_dotenv()
 
 # Initialize OpenAI-compatible client routed through OmniRoute gateway.
 client = OpenAI(
@@ -74,6 +79,32 @@ game_memory = "- Controls: WASD/Arrows (Move), Space (Jump), Mouse (Aim & Click)
 current_plan = {"goal": "Initialize", "steps": []}
 last_progress_time = time.time()
 stuck_detection_count = 0
+held_keys = set()          # Keys currently pressed down, so recovery can always release them
+capture_failures = 0       # Consecutive failed captures (missing window), used for rate-limited logging
+
+
+def release_all_keys():
+    """Release every key this agent is still holding, so recovery never fights its own input."""
+    for target_key in list(held_keys):
+        try:
+            keyboard_ctrl.release(target_key)
+        except Exception:
+            pass
+        held_keys.discard(target_key)
+
+
+def ensure_game_focus():
+    """Make sure the game window holds keyboard focus before synthesizing any input."""
+    if not cached_hwnd or not win32gui.IsWindow(cached_hwnd):
+        return False
+    try:
+        if win32gui.GetForegroundWindow() == cached_hwnd:
+            return True
+        win32gui.SetForegroundWindow(cached_hwnd)
+        time.sleep(0.05)
+        return win32gui.GetForegroundWindow() == cached_hwnd
+    except Exception:
+        return False
 
 # --- Tool Definitions ---
 
@@ -120,6 +151,8 @@ def key_action(key: str, action_type: str, hold_duration: float = 0.1):
     """
     print(f"🎮 [Keyboard] {action_type} -> {key} (duration: {hold_duration}s)")
     try:
+        if not ensure_game_focus():
+            return "Error: game window is not focused; input was not sent."
         special_keys = {
             "space": pynput.keyboard.Key.space,
             "left": pynput.keyboard.Key.left,
@@ -141,13 +174,16 @@ def key_action(key: str, action_type: str, hold_duration: float = 0.1):
             return f"Error: Unsupported key '{key}'. Use single characters ('a', 'd', 'w', 's', 'r') or valid special keys ({', '.join(special_keys.keys())})."
 
         if action_type == "press_key":
+            hold_duration = max(0.0, min(float(hold_duration), 3.0))
             keyboard_ctrl.press(target_key)
             time.sleep(hold_duration)
             keyboard_ctrl.release(target_key)
         elif action_type == "key_down":
             keyboard_ctrl.press(target_key)
+            held_keys.add(target_key)
         elif action_type == "key_up":
             keyboard_ctrl.release(target_key)
+            held_keys.discard(target_key)
         else:
             return f"Error: Invalid action_type '{action_type}'. Use 'press_key', 'key_down', or 'key_up'."
         return f"Success: {action_type} {key}"
@@ -161,6 +197,14 @@ def mouse_action(action: str, button: str = "left", x: int = None, y: int = None
     """
     print(f"🖱️ [Mouse] Action: {action}, Button: {button}, Image Pos: ({x}, {y})")
     try:
+        if (x is None) != (y is None):
+            return "Error: provide both x and y, or neither (neither = current cursor position)."
+        if action in ("move",) and x is None:
+            return "Error: 'move' requires x and y in captured-image coordinates."
+        if button not in ("left", "right"):
+            return f"Error: Unsupported button '{button}'. Use 'left' or 'right'."
+        if not ensure_game_focus():
+            return "Error: game window is not focused; mouse input was not sent."
         if x is not None and y is not None:
             img_w = max(1, last_capture_meta["image_width"])
             img_h = max(1, last_capture_meta["image_height"])
@@ -176,7 +220,7 @@ def mouse_action(action: str, button: str = "left", x: int = None, y: int = None
             if cached_hwnd and win32gui.IsWindow(cached_hwnd):
                 screen_x, screen_y = win32gui.ClientToScreen(cached_hwnd, (client_x, client_y))
             else:
-                screen_x, screen_y = client_x, client_y
+                return "Error: game window handle is not available; cannot map coordinates."
 
             print(f"   └ [Coord Mapped] Client: ({client_x}, {client_y}) -> Screen: ({screen_x}, {screen_y})")
             win32api.SetCursorPos((screen_x, screen_y))
@@ -215,6 +259,27 @@ available_tools = {
     "mouse_action": mouse_action,
     "update_game_memory": update_game_memory
 }
+
+
+def execute_tool_call(fn_name: str, raw_arguments):
+    """Parse and run one tool call, turning every failure into model-readable feedback."""
+    if fn_name not in available_tools:
+        return f"Error: Unknown tool '{fn_name}'"
+    if raw_arguments in (None, ""):
+        fn_args = {}
+    else:
+        try:
+            fn_args = json.loads(raw_arguments)
+        except (TypeError, json.JSONDecodeError) as e:
+            return f"Error: Invalid JSON arguments ({e})"
+    if not isinstance(fn_args, dict):
+        return "Error: arguments must be a JSON object"
+    try:
+        return str(available_tools[fn_name](**fn_args))
+    except TypeError as e:
+        return f"Error: Bad arguments for {fn_name}: {e}"
+    except Exception as e:
+        return f"Error: {fn_name} failed: {type(e).__name__}: {e}"
 
 # --- OpenAI Function Calling Tool Schemas ---
 
@@ -388,17 +453,41 @@ def capture_game_client_area(window_title: str):
 
 # --- Main Autonomous Agent Loop ---
 
+def call_model_with_retry(messages, max_retries: int = 4):
+    """Call the chat endpoint, retrying transient failures instead of killing the run."""
+    delay = 1.0
+    for attempt in range(1, max_retries + 1):
+        try:
+            return client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=messages,
+                tools=tools_definition,
+                tool_choice="auto",
+                max_tokens=MAX_COMPLETION_TOKENS
+            )
+        except Exception as e:
+            print(f"⚠️ [API Error] attempt {attempt}/{max_retries}: {type(e).__name__}: {e}")
+            if attempt == max_retries:
+                return None
+            time.sleep(delay)
+            delay = min(delay * 2, 15.0)
+    return None
+
+
 def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str = DEFAULT_AGENT_LANGUAGE):
     """
     Main event loop handling visual observation, LLM reasoning via Tool Calling, and Visual-Stasis Circuit Breaker logic.
     Param window_title: Target game window title string.
     Param language: Sets the language context for internal reasoning and system instructions (e.g., 'en', 'ko').
     """
-    global last_progress_time, stuck_detection_count, current_plan
+    global last_progress_time, stuck_detection_count, current_plan, capture_failures
     
     frame_history = []
     max_frames = MAX_SHORT_TERM_FRAMES
     prev_stasis_gray = None
+    progress_streak = 0
+    last_action_sig = None
+    repeat_streak = 0
     recovery_alert = ""
     recent_tool_feedback = []
 
@@ -408,8 +497,17 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
         while True:
             img_b64, curr_stasis_gray = capture_game_client_area(window_title)
             if not img_b64:
+                capture_failures += 1
+                if capture_failures == 1 or capture_failures % 20 == 0:
+                    print(f"⏳ [Waiting] No capturable window matching '{window_title}' "
+                          f"({capture_failures} attempts). Check the window title and that the game is running.")
+                # A capture gap is not evidence of gameplay stasis.
+                prev_stasis_gray = None
+                progress_streak = 0
+                last_progress_time = time.time()
                 time.sleep(0.5)
                 continue
+            capture_failures = 0
 
             # Measure actual visual progress independently of tool_calls frequency.
             current_time = time.time()
@@ -417,6 +515,13 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
             prev_stasis_gray = curr_stasis_gray
 
             if frame_diff >= SCREEN_DIFF_THRESHOLD:
+                progress_streak += 1
+            else:
+                progress_streak = 0
+
+            # Only a sustained change counts as progress, so blinking HUD / one-off
+            # animations cannot keep resetting the stasis timer.
+            if progress_streak >= STASIS_PROGRESS_STREAK:
                 last_progress_time = current_time
                 recovery_alert = ""
 
@@ -425,10 +530,19 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
                 frame_history.pop(0)
 
             # Circuit Breaker Pattern: Triggers recovery planning only when screen stasis persists beyond timeout.
+            # Two independent signals: (1) the screen has not changed, and (2) the model keeps
+            # repeating the same tool calls while the screen is not changing. A game with
+            # animated decorations can keep (1) quiet forever, so (2) covers that blind spot.
             stasis_duration = current_time - last_progress_time
-            if stasis_duration > CIRCUIT_BREAKER_TIMEOUT:
+            screen_static = frame_diff < SCREEN_DIFF_THRESHOLD
+            action_loop = repeat_streak >= REPEAT_ACTION_LIMIT
+            if stasis_duration > CIRCUIT_BREAKER_TIMEOUT or (screen_static and action_loop):
                 stuck_detection_count += 1
                 print(f"⚠️ [Circuit Breaker] Screen stasis detected ({stasis_duration:.1f}s, diff={frame_diff:.2f})! Count: {stuck_detection_count}")
+                # Drop every key we are still holding first: a stuck direction key
+                # would otherwise cancel the "opposite direction" recovery input.
+                release_all_keys()
+                repeat_streak = 0
                 update_plan(
                     status="STUCK",
                     reason="Screen stasis detected",
@@ -441,10 +555,12 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
                     f"\n[CRITICAL CIRCUIT BREAKER ALERT #{stuck_detection_count}]\n"
                     f"Screen has remained visually static for {stasis_duration:.1f}s despite recent tool calls. "
                     "Your previous actions are NOT making progress (blocked by wall/obstacle or deadlocked). "
+                    "All held keys were released. "
                     "You MUST call 'update_plan' with a new alternative route or opposite direction/aim immediately."
                 )
-                # Reset progress timer after triggering recovery so the agent gets a fresh window to execute the new plan.
-                last_progress_time = current_time
+                # Back off progressively so a truly impassable state is not hammered every 5 seconds.
+                backoff = CIRCUIT_BREAKER_TIMEOUT * (1 + min(stuck_detection_count - 1, MAX_RESET_WINDOW))
+                last_progress_time = current_time + (backoff - CIRCUIT_BREAKER_TIMEOUT)
 
             # Format bounded single-turn tool execution feedback for the model
             if recent_tool_feedback:
@@ -490,37 +606,35 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
             ]
 
             # Invoke the OmniRoute / OpenAI compatible LLM endpoint.
-            response = client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=messages,
-                tools=tools_definition,
-                tool_choice="auto",
-                max_tokens=300
-            )
+            response = call_model_with_retry(messages)
+            if response is None or not getattr(response, "choices", None):
+                print("⚠️ [API] no usable response this turn; continuing.")
+                time.sleep(1.0)
+                continue
 
             response_message = response.choices[0].message
 
             # Clear previous turn's feedback and record only the current turn's tool execution results
             recent_tool_feedback = []
 
+            # Track whether this turn repeats the previous turn's exact action set.
+            if response_message.tool_calls:
+                action_sig = tuple(
+                    (tc.function.name, tc.function.arguments) for tc in response_message.tool_calls
+                )
+                repeat_streak = repeat_streak + 1 if action_sig == last_action_sig else 0
+                last_action_sig = action_sig
+            else:
+                last_action_sig = None
+                repeat_streak = 0
+
             if response_message.tool_calls:
                 for tool_call in response_message.tool_calls:
                     fn_name = tool_call.function.name
-                    try:
-                        fn_args = json.loads(tool_call.function.arguments)
-                    except json.JSONDecodeError as e:
-                        result = f"Error: Invalid JSON arguments ({str(e)})"
-                        print(f"   └ [Tool Result]: {result}")
-                        recent_tool_feedback.append(f"{fn_name}() -> {result[:MAX_TOOL_RESULT_CHARS]}")
-                        continue
-                    
-                    if fn_name in available_tools:
-                        result = str(available_tools[fn_name](**fn_args))
-                    else:
-                        result = f"Error: Unknown tool '{fn_name}'"
+                    result = execute_tool_call(fn_name, tool_call.function.arguments)
 
                     print(f"   └ [Tool Result]: {result}")
-                    compact_args = json.dumps(fn_args, ensure_ascii=False)
+                    compact_args = (tool_call.function.arguments or "")
                     if len(compact_args) > 80:
                         compact_args = compact_args[:77] + "..."
                     recent_tool_feedback.append(
@@ -537,6 +651,7 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
             # NOTE: Loop delay is kept low to ensure responsive frame-by-frame monitoring.
 
     except KeyboardInterrupt:
+        release_all_keys()
         print("\n🛑 Autonomous Agent stopped by user.")
 
 if __name__ == "__main__":
