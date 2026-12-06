@@ -27,6 +27,9 @@ key_down(key) / key_up(key) / press_key(key): 이동, 점프, 스킬 등 키 홀
 마우스 제어 툴
 move_mouse(x, y): 게임 창 클라이언트 좌표계 기준 마우스 커서 즉시 이동.
 click_mouse(button, action): 좌/우 클릭, 누르고 있기(드래그 및 차징 공격) 제어.
+
+- 외부저장소에서 가져올 예정
+
 메모리 갱신 툴
 update_game_memory(rule): 플레이 중 파악한 조준 기믹이나 지형 규칙을 메모장에 반영.
 Phase 4: 자율 복구 및 서킷 브레이커 루프 (Autonomous Recovery & Deadlock Handling)
