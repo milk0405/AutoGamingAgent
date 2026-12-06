@@ -6,6 +6,7 @@ Architecture:
 - Employs Function Calling for structured planning and execution (Keyboard + Mouse).
 - Integrates win32gui client-area coordinate mapping to eliminate multi-monitor DPI offset errors.
 - Implements a visual-stasis Circuit Breaker pattern for deadlock/stuck recovery without human intervention.
+- Feeds bounded single-turn tool execution results back to the model without conversation history bloat.
 - Supports dynamic language settings for internal reasoning and prompt direction.
 """
 
@@ -30,6 +31,8 @@ import ctypes
 TARGET_WINDOW_TITLE = "TargetGameWindow"  # Target game window title substring for HWND lookup
 DEFAULT_AGENT_LANGUAGE = "en"            # Default language context for reasoning and system prompts ('en', 'ko')
 MAX_SHORT_TERM_FRAMES = 2                # Number of recent frames to retain for short-term memory stream
+MAX_TOOL_FEEDBACK_ITEMS = 6              # Max number of recent tool results retained for next-turn feedback
+MAX_TOOL_RESULT_CHARS = 160              # Truncation limit per tool result string to keep token usage flat
 CIRCUIT_BREAKER_TIMEOUT = 5.0            # Screen stasis threshold (seconds) to trigger deadlock recovery
 SCREEN_DIFF_THRESHOLD = 3.5              # Mean pixel delta (0-255) below which screen is considered static/stuck
 STASIS_THUMBNAIL_SIZE = (64, 36)         # Low-res grayscale thumbnail size for fast visual stasis comparison
@@ -117,13 +120,25 @@ def key_action(key: str, action_type: str, hold_duration: float = 0.1):
     """
     print(f"🎮 [Keyboard] {action_type} -> {key} (duration: {hold_duration}s)")
     try:
-        target_key = key.lower()
-        if target_key == "space":
-            target_key = pynput.keyboard.Key.space
-        elif target_key == "left":
-            target_key = pynput.keyboard.Key.left
-        elif target_key == "right":
-            target_key = pynput.keyboard.Key.right
+        special_keys = {
+            "space": pynput.keyboard.Key.space,
+            "left": pynput.keyboard.Key.left,
+            "right": pynput.keyboard.Key.right,
+            "up": pynput.keyboard.Key.up,
+            "down": pynput.keyboard.Key.down,
+            "enter": pynput.keyboard.Key.enter,
+            "esc": pynput.keyboard.Key.esc,
+            "shift": pynput.keyboard.Key.shift,
+            "ctrl": pynput.keyboard.Key.ctrl,
+            "tab": pynput.keyboard.Key.tab,
+        }
+        normalized = key.lower().strip()
+        if normalized in special_keys:
+            target_key = special_keys[normalized]
+        elif len(normalized) == 1:
+            target_key = normalized
+        else:
+            return f"Error: Unsupported key '{key}'. Use single characters ('a', 'd', 'w', 's', 'r') or valid special keys ({', '.join(special_keys.keys())})."
 
         if action_type == "press_key":
             keyboard_ctrl.press(target_key)
@@ -133,6 +148,8 @@ def key_action(key: str, action_type: str, hold_duration: float = 0.1):
             keyboard_ctrl.press(target_key)
         elif action_type == "key_up":
             keyboard_ctrl.release(target_key)
+        else:
+            return f"Error: Invalid action_type '{action_type}'. Use 'press_key', 'key_down', or 'key_up'."
         return f"Success: {action_type} {key}"
     except Exception as e:
         return f"Error: {str(e)}"
@@ -175,6 +192,8 @@ def mouse_action(action: str, button: str = "left", x: int = None, y: int = None
             mouse_ctrl.press(btn)
         elif action == "release":
             mouse_ctrl.release(btn)
+        else:
+            return f"Error: Invalid mouse action '{action}'. Use 'move', 'click', 'press', or 'release'."
         return f"Success: mouse {action}"
     except Exception as e:
         return f"Error: {str(e)}"
@@ -381,6 +400,7 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
     max_frames = MAX_SHORT_TERM_FRAMES
     prev_stasis_gray = None
     recovery_alert = ""
+    recent_tool_feedback = []
 
     print(f"🚀 [Autonomous Agent Started] Target Window: '{window_title}' | Language: {language}")
     
@@ -426,6 +446,17 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
                 # Reset progress timer after triggering recovery so the agent gets a fresh window to execute the new plan.
                 last_progress_time = current_time
 
+            # Format bounded single-turn tool execution feedback for the model
+            if recent_tool_feedback:
+                feedback_lines = "\n".join(f"- {item}" for item in recent_tool_feedback)
+                tool_feedback_section = (
+                    "\n[Last Turn Tool Execution Results]\n"
+                    f"{feedback_lines}\n"
+                    "(If any tool returned an 'Error:', adjust your arguments and retry.)"
+                )
+            else:
+                tool_feedback_section = ""
+
             # Dynamic language instruction injected into system prompt based on user parameter.
             lang_instruction = f"All reasoning, plan goals, and plan steps must be written in '{language}' language." if language != "en" else "All reasoning must be in English."
 
@@ -435,6 +466,7 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
             You must use 'create_plan' or 'update_plan' to structure your tactical actions. No human help is available; you must recover from deaths or obstacles by yourself.
             {lang_instruction}
             {recovery_alert}
+            {tool_feedback_section}
             
             [Global Game Memory]
             {game_memory}
@@ -468,14 +500,34 @@ def autonomous_agent_loop(window_title: str = TARGET_WINDOW_TITLE, language: str
 
             response_message = response.choices[0].message
 
+            # Clear previous turn's feedback and record only the current turn's tool execution results
+            recent_tool_feedback = []
+
             if response_message.tool_calls:
                 for tool_call in response_message.tool_calls:
                     fn_name = tool_call.function.name
-                    fn_args = json.loads(tool_call.function.arguments)
+                    try:
+                        fn_args = json.loads(tool_call.function.arguments)
+                    except json.JSONDecodeError as e:
+                        result = f"Error: Invalid JSON arguments ({str(e)})"
+                        print(f"   └ [Tool Result]: {result}")
+                        recent_tool_feedback.append(f"{fn_name}() -> {result[:MAX_TOOL_RESULT_CHARS]}")
+                        continue
                     
                     if fn_name in available_tools:
-                        result = available_tools[fn_name](**fn_args)
-                        print(f"   └ [Tool Result]: {result}")
+                        result = str(available_tools[fn_name](**fn_args))
+                    else:
+                        result = f"Error: Unknown tool '{fn_name}'"
+
+                    print(f"   └ [Tool Result]: {result}")
+                    compact_args = json.dumps(fn_args, ensure_ascii=False)
+                    if len(compact_args) > 80:
+                        compact_args = compact_args[:77] + "..."
+                    recent_tool_feedback.append(
+                        f"{fn_name}({compact_args}) -> {result[:MAX_TOOL_RESULT_CHARS]}"
+                    )
+                    if len(recent_tool_feedback) > MAX_TOOL_FEEDBACK_ITEMS:
+                        recent_tool_feedback.pop(0)
             else:
                 if response_message.content:
                     print(f"\n💬 [AI Reasoning]: {response_message.content}")
