@@ -1,5 +1,5 @@
 """
-Optional Debug Visualizer Module for AutoGamingAgent
+Optional Debug Extention Module for AutoGamingAgent
 ----------------------------------------------------
 Provides a No-op debugger (`NullDebugVisualizer`) when debugging is disabled,
 and a skeletal `DebugVisualizer` structure for subsequent phases (grid/marker
