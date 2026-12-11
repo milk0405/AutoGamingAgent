@@ -16,6 +16,7 @@ AutoGamingAgent/
 ├── README-ko.md           # 프로젝트 설명서 (한국어, 본 문서)
 ├── LICENSE                # 라이센스 파일 (MIT)
 ├── PLAN.md                # 개발 명세서 및 아키텍처 플랜
+├── debug_extension.py     # 디버그 확장 모듈 (옵션)
 ├── game_agent_autonomous.py # 메인 자율 에이전트 실행 코드
 ├── requirements.txt       # 파이썬 의존성 목록
 ├── .env.example           # 환경 변수 설정 템플릿
@@ -88,3 +89,9 @@ python game_agent_autonomous.py
 ## 📄 라이센스 (License)
 
 이 프로젝트는 **MIT License**를 따릅니다. 자세한 내용은 `LICENSE` 파일을 참고하세요.
+
+---
+
+## 리드미 관련
+
+milk0405 가 수정할땐 README 보다 README-ko 가 먼저 수정됩니다. 만약 README 에 10분 이상 반영되지 않는경우 이슈화 부탁드려요.
