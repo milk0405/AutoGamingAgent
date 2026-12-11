@@ -13,7 +13,8 @@ AutoGamingAgent/
 ├── README.md              # Main project documentation
 ├── README-ko.md           # Korean version of the project documentation
 ├── LICENSE                # MIT license
-├── PLAN.md                # Development specification and architecture plan
+├── PLAN.md                # Development specification and architecture plan (but TODO is managed with Issue)
+├── debug_extension.py     # Optional debug extension
 ├── game_agent_autonomous.py # Main autonomous agent execution code
 ├── requirements.txt       # Python dependency list
 ├── .env.example           # Environment variable template
